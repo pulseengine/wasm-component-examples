@@ -16,7 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        # macos-latest moved to hosted-macos.yml (owner decision
+        # macos-off-gate, 2026-12-10): push to main, nightly and dispatch only.
+        os: [ubuntu-24.04]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,6 +67,38 @@ jobs:
           path: |
             bazel-out/**/bin/**/*.wasm
           retention-days: 7
+
+  hosted-report-self-test:
+    name: Hosted macOS report self-test
+    # Runs the classifier of hosted-macos.yml "Report hosted macOS failures"
+    # (extracted verbatim) on planted job lists: a failed job, a runner
+    # no-show (cancelled with 0 steps) and an empty list must each fail it,
+    # and an all-green list must pass. hosted-macos.yml itself never runs
+    # on pull requests, so this is where a broken classifier shows up.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Planted job lists must fail the classifier
+        run: |
+          set -u
+          sed -n '/# hosted-report-begin/,/# hosted-report-end/p' .github/workflows/hosted-macos.yml > "$RUNNER_TEMP/classify.sh"
+          grep -q 'hosted-report-end' "$RUNNER_TEMP/classify.sh"
+          ok='{"name":"Build on macos-latest","conclusion":"success","steps":[{"name":"Set up job"}]}'
+          me='{"name":"self-job","conclusion":null,"steps":[{"name":"Set up job"}]}'
+          check() { # $1 expected exit, $2 expected text, $3 jobs json
+            printf '%s' "$3" > "$RUNNER_TEMP/jobs.json"
+            out=$(JOBS="$RUNNER_TEMP/jobs.json" SELF=self-job sh "$RUNNER_TEMP/classify.sh") && code=0 || code=$?
+            echo "$out"
+            case "$code:$out" in
+              "$1:"*"$2"*) ;;
+              *) echo "::error::classifier gave exit $code, wanted $1 with /$2/"; exit 1 ;;
+            esac
+          }
+          check 0 'every hosted macOS job passed' "{\"jobs\":[$ok,$me]}"
+          check 1 'FAILURE: Build on macos-latest' '{"jobs":[{"name":"Build on macos-latest","conclusion":"failure","steps":[{"name":"Set up job"}]}]}'
+          check 1 'NO-SHOW: Build on macos-latest' '{"jobs":[{"name":"Build on macos-latest","conclusion":"cancelled","steps":[]}]}'
+          check 1 'ERROR: the jobs list of this run is missing or empty' ''
+          check 1 'ERROR: the jobs list of this run is missing or empty' "{\"jobs\":[$me]}"
 
   test-rust-cli:
     name: Test Rust CLI Components

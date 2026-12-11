@@ -47,7 +47,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        # repository_dispatch fires on every rules_wasm_component PR: Linux
+        # only there (owner decision macos-off-gate, 2026-12-10). macOS stays
+        # on workflow_dispatch and the weekly schedule.
+        os: ${{ fromJSON(github.event_name == 'repository_dispatch' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
 
     steps:
       - name: Determine rules_wasm_component ref

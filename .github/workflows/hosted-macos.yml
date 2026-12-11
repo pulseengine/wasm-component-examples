@@ -1,0 +1,154 @@
+name: Hosted macOS
+
+# Owner decision macos-off-gate (2026-12-10): hosted macOS jobs are required
+# nowhere and never run on pull requests. They run on every push to main,
+# nightly, and on manual dispatch; Linux (ci.yml) is the gate. The macOS cell
+# of integration-test.yml runs on workflow_dispatch and the weekly schedule,
+# not on repository_dispatch (fired by every rules_wasm_component PR).
+# ci.yml "Hosted macOS report self-test" proves the classifier below on
+# planted job lists. A red job or a runner no-show on main opens or updates
+# one issue labelled hosted-macos (job "Report hosted macOS failures"). Wrong
+# if macOS-only regressions show up often in those issues: then it goes back
+# to the owner (own Mac runner).
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CI: true
+
+jobs:
+  build-macos:
+    name: Build on macos-latest
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Bazelisk
+        run: |
+          if [ "$RUNNER_OS" == "Linux" ]; then
+            curl -LO https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+            chmod +x bazelisk-linux-amd64
+            sudo mv bazelisk-linux-amd64 /usr/local/bin/bazel
+          else
+            brew install bazelisk
+          fi
+
+      - name: Build all components
+        # The rust_p3 *_bindings_host targets (and the *_wasm_lib_release_host
+        # libraries built on them) cannot compile async-typed WIT
+        # (pulseengine/rules_wasm_component#720); nothing here consumes them.
+        run: >-
+          bazel build -- //...
+          -//rust_p3:concurrent_tasks_bindings_host
+          -//rust_p3:text_processor_bindings_host
+          -//rust_p3:p3_runner_bindings_host
+          -//rust_p3:concurrent_tasks_wasm_lib_release_host
+          -//rust_p3:text_processor_wasm_lib_release_host
+          -//rust_p3:p3_runner_wasm_lib_release_host
+
+      - name: List built artifacts
+        run: |
+          echo "=== C Components ==="
+          bazel cquery --output=files '//c:all' 2>/dev/null || true
+          echo ""
+          echo "=== C++ Components ==="
+          bazel cquery --output=files '//cpp:all' 2>/dev/null || true
+          echo ""
+          echo "=== Rust Components ==="
+          bazel cquery --output=files '//rust:all' 2>/dev/null || true
+          echo ""
+          echo "=== Rust P3 Components ==="
+          bazel cquery --output=files '//rust_p3:all' 2>/dev/null || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm-components-macos-latest
+          path: |
+            bazel-out/**/bin/**/*.wasm
+          retention-days: 7
+
+
+  report:
+    name: Report hosted macOS failures
+    runs-on: ubuntu-24.04
+    needs: [build-macos]
+    if: always()
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # Classifies every other job of this run from the jobs API. A job
+      # cancelled before its first step is a runner no-show, which
+      # needs.*.result cannot tell apart from a cancel mid-run. The block
+      # between the markers runs verbatim in ci-controls.toml
+      # "hosted-report-*" against planted job lists.
+      - name: Classify the hosted jobs of this run
+        id: classify
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELF: Report hosted macOS failures
+          PROBLEMS: ${{ runner.temp }}/problems.txt
+        run: |
+          JOBS="$RUNNER_TEMP/jobs.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" > "$JOBS" || true
+          # hosted-report-begin
+          # An unreadable, empty or self-only jobs list is an ERROR, never a pass.
+          problems=$(jq -r -s --arg self "$SELF" '
+            [(.[0].jobs // [])[] | select(.name != $self)] as $j
+            | if ($j | length) == 0 then "ERROR: the jobs list of this run is missing or empty"
+              else $j[]
+                | if .conclusion == "success" or .conclusion == "skipped" then empty
+                  elif .conclusion == "cancelled" and ((.steps // []) | length) == 0
+                    then "NO-SHOW: \(.name): cancelled with 0 steps, the hosted runner never started it"
+                  else "\((.conclusion // "unfinished") | ascii_upcase): \(.name)" end
+              end' "$JOBS") \
+            || problems="ERROR: the jobs list of this run could not be read"
+          if [ -n "$problems" ]; then
+            printf '%s\n' "$problems" | tee "${PROBLEMS:-/dev/null}"
+            exit 1
+          fi
+          echo "every hosted macOS job passed"
+          # hosted-report-end
+
+      - name: Open or update the hosted-macos issue
+        if: steps.classify.outcome == 'failure' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROBLEMS: ${{ runner.temp }}/problems.txt
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          body="$RUNNER_TEMP/issue.md"
+          {
+            echo "Hosted macOS run on \`${GITHUB_SHA}\` (${GITHUB_EVENT_NAME}): $RUN_URL"
+            echo
+            sed 's/^/- /' "$PROBLEMS"
+          } > "$body"
+          gh label create hosted-macos --color d93f0b \
+            --description "Hosted macOS job red or not started on main" --force
+          n=$(gh issue list --label hosted-macos --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body-file "$body"
+          else
+            gh issue create --title "Hosted macOS CI red on main" \
+              --label hosted-macos --body-file "$body"
+          fi
+
+      - name: Fail the run on a hosted macOS problem
+        if: steps.classify.outcome == 'failure'
+        run: |
+          cat "$RUNNER_TEMP/problems.txt"
+          exit 1
