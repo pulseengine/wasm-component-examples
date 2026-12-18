@@ -116,7 +116,9 @@ jobs:
 
       - name: Install Wasmtime
         run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash
+          # Pinned: without --version the installer asks the unauthenticated GitHub
+          # API for "latest" and can parse the version as "{".
+          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version v51.0.2
           echo "$HOME/.wasmtime/bin" >> $GITHUB_PATH
 
       - name: Build Rust CLI components
@@ -155,7 +157,9 @@ jobs:
 
       - name: Install Wasmtime
         run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash
+          # Pinned: without --version the installer asks the unauthenticated GitHub
+          # API for "latest" and can parse the version as "{".
+          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version v51.0.2
           echo "$HOME/.wasmtime/bin" >> $GITHUB_PATH
 
       - name: Build P3 composed CLI
